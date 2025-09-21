@@ -8,6 +8,7 @@ from .state import AgentState
 from .earthquake_agent import EarthquakeAgent
 import logging
 import json
+from .damage_estimator_agent import DamageEstimatorAgent
 from .watcher_agent import WatcherAgent
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -40,6 +41,12 @@ class MainAgent:
             logger.info("WatcherAgent (SmolVLM2) başarıyla yüklendi")
         except Exception as e:
             logger.error(f"WatcherAgent yüklenemedi: {e}")
+            
+        try:
+            self.agents["damage_estimator"] = DamageEstimatorAgent()
+            logger.info("✅ DamageEstimatorAgent (YOLO11) başarıyla yüklendi")
+        except Exception as e:
+            logger.error(f"❌ DamageEstimatorAgent yüklenemedi: {e}")
         self.graph = self._create_graph()
         
     def _create_graph(self):
@@ -216,36 +223,86 @@ class MainAgent:
         try:
             agent_response = state.get("agent_response", {})
             
+            # Sub-agent'tan yanıt geldiyse
             if agent_response and agent_response.get("success"):
-                # Sub-agent'tan başarılı yanıt
                 response_content = agent_response["response"]
                 
-                # Video path varsa state'e ekle
-                if agent_response.get("video_path"):
-                    state["video_path"] = agent_response["video_path"]
+                # 1. VIDEO VAR MI KONTROL ET
+                video_path = agent_response.get("video_path")
+                if video_path:
+                    state["video_path"] = video_path
                 
-                if agent_response.get("video_paths"):
-                    state["video_paths"] = agent_response["video_paths"]
+                # Çoklu video varsa
+                video_paths = agent_response.get("video_paths")
+                if video_paths:
+                    state["video_paths"] = video_paths
                 
+                # 2. HARİTA VAR MI KONTROL ET (EarthquakeAgent'tan)
+                if agent_response.get("map"):
+                    state["map"] = agent_response["map"]
+                
+                # 3. DEPREM TESPİT EDİLDİ Mİ? (WatcherAgent'tan)
+                if (agent_response.get("earthquake_detected") and 
+                    video_path and 
+                    "damage_estimator" in self.agents):
+                    
+                    logger.info("🚨 Deprem tespit edildi! Otomatik hasar analizi başlatılıyor...")
+                    
+                    try:
+                        # Damage Estimator'ı çalıştır
+                        damage_result = self.agents["damage_estimator"].process_request(video_path)
+                        
+                        if damage_result.get("success"):
+                            # Kombine rapor oluştur
+                            combined_report = f"""
+    {response_content}
+
+    {'='*50}
+
+    ## 🔍 OTOMATİK HASAR ANALİZİ BAŞLATILDI
+
+    {damage_result['response']}
+
+    ---
+    _Sistem otomatik olarak hasar tespiti yaptı._
+    """
+                            response_content = combined_report
+                            
+                            # Damage video varsa state'e ekle
+                            if damage_result.get("output_video"):
+                                state["damage_video"] = damage_result["output_video"]
+                        else:
+                            # Hasar analizi başarısız
+                            response_content += "\n\n⚠️ Not: Hasar analizi yapılamadı."
+                            
+                    except Exception as damage_error:
+                        logger.error(f"Hasar analizi hatası: {damage_error}")
+                        response_content += f"\n\n⚠️ Hasar analizi hatası: {str(damage_error)}"
+                
+                # Final response
                 final_response = AIMessage(content=response_content)
+                
+            # Sub-agent başarısız olduysa
+            elif agent_response and not agent_response.get("success"):
+                error_msg = agent_response.get("error", "Bilinmeyen hata")
+                final_response = AIMessage(
+                    content=f"Üzgünüm, bilgi alınırken bir hata oluştu: {error_msg}"
+                )
+                
+            # Direct response (sub-agent kullanılmadıysa)
             else:
-                # Normal Gemini yanıtı veya hata
-                if agent_response and not agent_response.get("success"):
-                    error_msg = agent_response.get("error", "Bilinmeyen hata")
-                    final_response = AIMessage(
-                        content=f"Üzgünüm, bilgi alınırken bir hata oluştu: {error_msg}"
-                    )
-                else:
-                    # Direct Gemini response
-                    response = self.llm.invoke(state["messages"])
-                    final_response = response
+                # Gemini ile doğrudan yanıt
+                response = self.llm.invoke(state["messages"])
+                final_response = response
             
+            # Mesajı state'e ekle
             state["messages"].append(final_response)
             state["current_step"] = "completed"
             
             return state
             
         except Exception as e:
+            logger.error(f"Yanıt oluşturma hatası: {e}")
             error_msg = AIMessage(content=f"Üzgünüm, bir hata oluştu: {str(e)}")
             state["messages"].append(error_msg)
             state["current_step"] = "error"
@@ -296,54 +353,75 @@ class MainAgent:
         
         return "Yanıt oluşturulamadı."
     def run_with_details(self, user_input: str, message_history: list = None) -> Dict[str, Any]:
-        """Run method that returns response with video and map details."""
+        """Run method that returns response with all media (video, map, damage video)."""
         logger.info(f"MainAgent run_with_details: {user_input}")
         
         if message_history is None:
             message_history = []
         
+        # Add user message
         message_history.append(HumanMessage(content=user_input))
         
+        # Create initial state
         initial_state = {
             "messages": message_history,
             "current_step": "start",
             "request_type": None,
             "selected_agent": None,
             "agent_response": None,
-            "video_path": None  # Video path için alan ekle
+            "video_path": None,
+            "video_paths": None,
+            "map": None,
+            "damage_video": None
         }
         
+        # Run the graph
         result = self.graph.invoke(initial_state)
         
-        # Extract response, map and video
+        # Extract all media from result
         response_text = ""
         map_object = None
         video_path = None
+        video_paths = None
+        damage_video = None
         
+        # Get the last AI message
         for msg in reversed(result["messages"]):
             if isinstance(msg, AIMessage):
                 response_text = msg.content
                 break
         
-        # Check for map (earthquake agent)
+        # Check for earthquake map
         if result.get("agent_response") and result["agent_response"].get("map"):
             map_object = result["agent_response"]["map"]
+        elif result.get("map"):
+            map_object = result["map"]
         
-        # Check for video (watcher agent)
-        if result.get("agent_response") and result["agent_response"].get("video_path"):
-            video_path = result["agent_response"]["video_path"]
-        elif result.get("video_path"):
+        # Check for video(s)
+        if result.get("agent_response"):
+            # Tekli video
+            if result["agent_response"].get("video_path"):
+                video_path = result["agent_response"]["video_path"]
+            # Çoklu video
+            if result["agent_response"].get("video_paths"):
+                video_paths = result["agent_response"]["video_paths"]
+        
+        # Direct state'ten de kontrol et
+        if result.get("video_path"):
             video_path = result["video_path"]
-        if result.get("agent_response") and result["agent_response"].get("video_paths"):
-            video_paths = result["agent_response"]["video_paths"]
-        else:
-            video_paths = None
+        if result.get("video_paths"):
+            video_paths = result["video_paths"]
+        
+        # Check for damage analysis video
+        if result.get("damage_video"):
+            damage_video = result["damage_video"]
         
         return {
             "response": response_text or "Yanıt oluşturulamadı.",
             "map": map_object,
-            "video": video_path,  # Tekli video
-            "video_paths": video_paths  # Çoklu video
+            "video": video_path,
+            "video_paths": video_paths,
+            "damage_video": damage_video
         }
     def get_agent_status(self) -> Dict[str, Any]:
         """Tüm agentların durumunu döndür"""

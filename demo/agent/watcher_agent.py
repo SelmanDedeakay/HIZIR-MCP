@@ -55,16 +55,16 @@ class WatcherAgent:
     def analyze_location(self, location_key: str = "taksim", duration: int = 10) -> Dict[str, Any]:
         """Belirtilen konumdan video al ve analiz et"""
         logger.info(f"WatcherAgent analyzing location: {location_key}")
-        
-        # FFmpeg kontrolü
-        if not self.check_ffmpeg():
-            error_msg = "FFmpeg yüklü değil. Video yakalama için FFmpeg gereklidir."
-            logger.error(error_msg)
-            return {
-                "success": False,
-                "error": error_msg,
-                "analysis": f"❌ {error_msg}\n\nKurulum:\n- Windows: choco install ffmpeg\n- Linux: sudo apt install ffmpeg\n- Mac: brew install ffmpeg"
-            }
+        if location_key != "demo":
+            # FFmpeg kontrolü
+            if not self.check_ffmpeg():
+                error_msg = "FFmpeg yüklü değil. Video yakalama için FFmpeg gereklidir."
+                logger.error(error_msg)
+                return {
+                    "success": False,
+                    "error": error_msg,
+                    "analysis": f"❌ {error_msg}\n\nKurulum:\n- Windows: choco install ffmpeg\n- Linux: sudo apt install ffmpeg\n- Mac: brew install ffmpeg"
+                }
         
         # Video classifier kontrolü
         if not self.video_classifier:
@@ -435,7 +435,37 @@ class WatcherAgent:
         
         try:
             query_lower = query.lower()
-            
+            if "demo" in query_lower or "test" in query_lower or "örnek" in query_lower:
+                logger.info("Demo mode requested")
+                
+                result = self.analyze_location("demo")
+                
+                # Demo için özel response formatı
+                if result["success"]:
+                    demo_response = self._format_demo_analysis(
+                        result.get("timestamp", ""),
+                        result.get("classification", ""),
+                        result.get("earthquake_detected", False),
+                        result.get("file_size", "N/A")
+                    )
+                    
+                    return {
+                        "success": True,
+                        "agent_name": self.name,
+                        "response": demo_response,
+                        "video_path": result.get("video_path"),
+                        "video_paths": None,
+                        "earthquake_detected": result.get("earthquake_detected", False),
+                        "is_demo": True
+                    }
+                else:
+                    return {
+                        "success": False,
+                        "agent_name": self.name,
+                        "response": result.get("analysis", "Demo video işlenemedi"),
+                        "video_path": None,
+                        "error": result.get("error")
+                    }
             # Konum mapping
             location_mapping = {
                 "saraçhane": "sarachane",
@@ -535,6 +565,48 @@ class WatcherAgent:
                 "video_path": None,
                 "video_paths": None
             }
+            
+    def _format_demo_analysis(self, timestamp: str, classification: str, is_earthquake: bool, file_size: str) -> str:
+        """Demo analizi için özel format"""
+        
+        if is_earthquake:
+            alert = "🚨 **DEMO: DEPREM BELİRTİSİ TESPİT EDİLDİ!** 🚨"
+            evaluation = """
+    ### ⚠️ Demo Analiz Sonucu:
+    Bu bir demo/test videosudur. Gerçek bir deprem durumu değildir.
+    Video analizi başarıyla tamamlandı ve sistem çalışıyor.
+    """
+        else:
+            alert = "✅ **DEMO: Normal Durum**"
+            evaluation = """
+    ### ✅ Demo Analiz Sonucu:
+    Demo videoda deprem belirtisi tespit edilmedi.
+    Sistem normal çalışıyor ve analiz yapabiliyor.
+    """
+        
+        return f"""
+    ## 🎬 Demo Video Analizi
+
+    {alert}
+
+    ### 📹 Video Bilgileri:
+    - **Tip:** Demo/Test Videosu
+    - **Dosya Boyutu:** {file_size}
+    - **Analiz Zamanı:** {timestamp}
+    - **Model:** SmolVLM2-500M-Video
+
+    ### 🔍 Analiz Sonucu:
+    {classification if classification else "Analiz yapılamadı"}
+
+    {evaluation}
+
+    ### ℹ️ Demo Hakkında:
+    Bu bir test videosudur. Gerçek zamanlı kamera görüntüsü değildir.
+    Sistemin çalıştığını doğrulamak için kullanılmaktadır.
+
+    ---
+    _HIZIR AI Demo Modu - Test Amaçlıdır_
+    """
     def _prepare_video_list(self, results: List[Dict]) -> List[Dict]:
         """Video listesini hazırla"""
         videos = []

@@ -1,5 +1,6 @@
 /app.py
-/best.pt
+*/best.pt
+*.mp4
 /earthquake_analyser.log
 /earthquake_monitor.py
 /mcp_server.py

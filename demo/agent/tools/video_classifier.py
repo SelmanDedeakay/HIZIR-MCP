@@ -23,9 +23,14 @@ class VideoClassifier:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
         self.is_loaded = False
-        
+        self.demo_video_path = "demo.mp4"  # Placeholder demo video path
         # Camera streams
         self.CAMERA_STREAMS = {
+            "demo": {
+                "url": "LOCAL_DEMO",
+                "name": "Demo Video",
+                "location": "Test"
+            },
             "kapali_carsi": {
                 "url": "https://livestream.ibb.gov.tr/cam_turistik/b_kapalicarsi.stream/playlist.m3u8",
                 "name": "Kapalı Çarşı",
@@ -84,11 +89,125 @@ class VideoClassifier:
             self.processor = None
             self.model = None
             return False
-
+    def process_demo_video(self) -> Dict[str, Any]:
+        """Process demo video file"""
+        logger.info("Processing demo video...")
+        
+        # Demo dosyası var mı kontrol et
+        if not os.path.exists(self.demo_video_path):
+            # Alternatif yollar dene
+            alternative_paths = [
+                "demo.mp4",
+                "./demo.mp4",
+                "recordings/demo.mp4",
+                "../demo.mp4"
+            ]
+            
+            demo_found = False
+            for path in alternative_paths:
+                if os.path.exists(path):
+                    self.demo_video_path = path
+                    demo_found = True
+                    logger.info(f"Demo video found at: {path}")
+                    break
+            
+            if not demo_found:
+                return {
+                    "success": False,
+                    "error": "Demo video bulunamadı. Lütfen 'demo.mp4' dosyasını proje dizinine ekleyin.",
+                    "video_path": None
+                }
+        
+        try:
+            # Demo videoya watermark ekle (opsiyonel)
+            current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            
+            # Watermark'lı kopya oluştur
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            recordings_dir = "recordings"
+            os.makedirs(recordings_dir, exist_ok=True)
+            output_path = os.path.join(recordings_dir, f"demo_analysis_{timestamp}.mp4")
+            
+            # FFmpeg ile watermark ekle
+            if self._add_watermark_to_demo(self.demo_video_path, output_path, current_time):
+                final_path = output_path
+                logger.info(f"Demo video with watermark saved to: {final_path}")
+            else:
+                # Watermark başarısız olursa orijinali kopyala
+                import shutil
+                shutil.copy2(self.demo_video_path, output_path)
+                final_path = output_path
+                logger.info(f"Demo video copied to: {final_path}")
+            
+            # Video bilgilerini al
+            file_size = os.path.getsize(final_path) / (1024 * 1024)  # MB
+            
+            return {
+                "success": True,
+                "video_path": final_path,
+                "location": "Demo Video",
+                "timestamp": current_time,
+                "duration": "Demo",
+                "file_size": f"{file_size:.2f} MB",
+                "is_demo": True
+            }
+            
+        except Exception as e:
+            logger.error(f"Error processing demo video: {e}")
+            return {
+                "success": False,
+                "error": f"Demo video işlenemedi: {str(e)}",
+                "video_path": None
+            }
+    
+    def _add_watermark_to_demo(self, input_path: str, output_path: str, timestamp: str) -> bool:
+        """Add watermark to demo video"""
+        try:
+            font_file = self._get_system_font()
+            
+            # Watermark filter
+            if font_file and os.path.exists(font_file):
+                filter_parts = [
+                    f"drawtext=fontfile='{font_file}':text='HIZIR AI - DEMO':fontsize=40:fontcolor=red:borderw=3:bordercolor=white:x=(w-text_w)/2:y=30",
+                    f"drawtext=fontfile='{font_file}':text='TEST ANALİZİ':fontsize=25:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
+                    f"drawtext=fontfile='{font_file}':text='Demo Video':fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
+                    f"drawtext=fontfile='{font_file}':text='{timestamp}':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45"
+                ]
+            else:
+                filter_parts = [
+                    "drawtext=text='HIZIR AI - DEMO':fontsize=40:fontcolor=red:borderw=3:bordercolor=white:x=(w-text_w)/2:y=30",
+                    "drawtext=text='TEST ANALIZI':fontsize=25:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
+                    "drawtext=text='Demo Video':fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
+                    f"drawtext=text='{timestamp}':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45"
+                ]
+            
+            vf_string = ",".join(filter_parts)
+            
+            cmd = [
+                "ffmpeg",
+                "-i", input_path,
+                "-vf", vf_string,
+                "-c:v", "libx264",
+                "-preset", "fast",
+                "-crf", "23",
+                "-c:a", "copy",
+                "-y",
+                output_path
+            ]
+            
+            logger.info("Adding watermark to demo video...")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            
+            return proc.returncode == 0
+            
+        except Exception as e:
+            logger.error(f"Failed to add watermark: {e}")
+            return False
     def capture_live_stream(self, location_key: str, duration: int = 10) -> Dict[str, Any]:
         """Capture video from live stream with watermark"""
         logger.info(f"Capturing video from: {location_key}")
-        
+        if location_key == "demo":
+            return self.process_demo_video()
         if location_key not in self.CAMERA_STREAMS:
             return {
                 "success": False,
@@ -244,8 +363,8 @@ class VideoClassifier:
     def classify_video(self, video_path: str) -> str:
         """Classify a video for earthquake signs using SmolVLM2"""
         if not self.is_loaded:
-            logger.warning("Model not loaded, cannot classify")
-            return "Model yüklü değil"
+            logger.warning("Model not loaded, returning demo message")
+            return "Model yüklü değil - Demo video kaydedildi"
         
         if not os.path.exists(video_path):
             logger.error(f"Video file not found: {video_path}")
@@ -255,9 +374,13 @@ class VideoClassifier:
             logger.info(f"Classifying video: {video_path}")
             
             # Simple prompt for clear response
-            prompt = """Look at this video and answer:
-            Is there any earthquake activity, shaking, or damage visible?
-            Answer with just: YES [reason] or NO [reason]"""
+            prompt = """Is there any sign of these examples below?:
+            -An earthquake happening.
+            -A post-earthquake area
+            -Shaking buildings
+            -Collapsed or damaged buildings.
+
+            If yes, shortly answer "Yes." else answer "No."""
             
             messages = [
                 {
