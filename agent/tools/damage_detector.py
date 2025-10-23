@@ -8,6 +8,7 @@ import os
 from datetime import datetime
 from collections import defaultdict
 import json
+from ..config import DamageConfig
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -15,19 +16,27 @@ logger = logging.getLogger(__name__)
 class DamageDetector:
     """YOLO11 based damage detection with object tracking"""
     
-    def __init__(self, model_path: str = "best.pt"):
+    def __init__(self, model_path: str = DamageConfig.DEFAULT_MODEL_PATH):
         """Initialize damage detector with YOLO11 model"""
         self.model_path = model_path
         self.model = None
         self.is_loaded = False
         
         # Class names
-        self.class_names = ['Global Collapse', 'Non-Collapse', 'Partial Collapse']
+        self.class_names = DamageConfig.CLASS_NAMES
         
         # Tracking için
         self.tracker = None
         self.tracked_objects = {}  # Object ID -> Info
         self.frame_count = 0
+        # Inference params
+        self.default_conf = DamageConfig.DEFAULT_CONF
+        self.iou_threshold = DamageConfig.IOU_THRESHOLD
+        self.max_det = DamageConfig.MAX_DETECTIONS
+        # Class thresholds (post-filter)
+        self.class_conf_thresholds = DamageConfig.CLASS_CONF_THRESHOLDS
+        # Stabilization params
+        self.min_hits_confirm = DamageConfig.MIN_HITS_CONFIRM
         
         # İstatistikler
         self.detection_stats = {
@@ -36,6 +45,26 @@ class DamageDetector:
             'Partial Collapse': 0,
             'total_unique_buildings': 0
         }
+
+    def _create_box_annotator(self) -> "sv.BoxAnnotator":
+        """Create a BoxAnnotator that is compatible with different supervision versions."""
+        try:
+            # Newer API may not accept text_thickness; try full first
+            return sv.BoxAnnotator(
+                thickness=2,
+                text_thickness=1,
+                text_scale=0.5
+            )
+        except TypeError:
+            try:
+                # Fallback without text_thickness
+                return sv.BoxAnnotator(
+                    thickness=2,
+                    text_scale=0.5
+                )
+            except TypeError:
+                # Final fallback to defaults
+                return sv.BoxAnnotator()
         
     def load_model(self):
         """Load YOLO11 model"""
@@ -47,13 +76,16 @@ class DamageDetector:
             logger.info(f"Loading YOLO11 model from: {self.model_path}")
             self.model = YOLO(self.model_path)
             
-            # ByteTrack tracker initialize
-            self.tracker = sv.ByteTrack(
-                track_thresh=0.25,
-                track_buffer=30,
-                match_thresh=0.8,
-                frame_rate=30
-            )
+            # ByteTrack tracker initialize (compatible with multiple supervision versions)
+            try:
+                # Newer supervision may not accept init kwargs
+                self.tracker = sv.ByteTrack()
+            except TypeError:
+                # Fallback: try with fewer/older args if available
+                try:
+                    self.tracker = sv.ByteTrack(track_thresh=0.25)
+                except Exception:
+                    self.tracker = sv.ByteTrack()
             
             self.is_loaded = True
             logger.info("✅ YOLO11 model loaded successfully")
@@ -111,14 +143,20 @@ class DamageDetector:
                 # Sample frames
                 if self.frame_count % sample_rate == 0:
                     # Run detection
-                    results = self.model(frame, conf=0.5)
+                    results = self.model(frame, conf=self.default_conf, iou=self.iou_threshold, max_det=self.max_det)
                     
                     if len(results) > 0 and results[0].boxes is not None:
                         # Convert to supervision format
                         detections = sv.Detections.from_ultralytics(results[0])
+                        # Filter detections by per-class confidence thresholds
+                        detections = self._filter_detections(detections)
                         
-                        # Apply tracking
-                        detections = self.tracker.update_with_detections(detections)
+                        # Apply tracking (API differences handled)
+                        if hasattr(self.tracker, "update_with_detections"):
+                            detections = self.tracker.update_with_detections(detections)
+                        else:
+                            # Some versions use update(detections)
+                            detections = self.tracker.update(detections)
                         
                         # Process tracked objects
                         self.process_tracked_objects(detections, self.frame_count / fps)
@@ -170,37 +208,59 @@ class DamageDetector:
             return
         
         for i, tracker_id in enumerate(detections.tracker_id):
+            # Skip invalid class ids
+            class_id = int(detections.class_id[i]) if i < len(detections.class_id) else None
+            if class_id is None or class_id < 0 or class_id >= len(self.class_names):
+                continue
+
+            class_name_current = self.class_names[class_id]
+            confidence = float(detections.confidence[i]) if i < len(detections.confidence) else 0.0
+            bbox = detections.xyxy[i]
+
             if tracker_id not in self.tracked_objects:
                 # Yeni obje
-                class_id = detections.class_id[i]
-                class_name = self.class_names[class_id]
-                confidence = detections.confidence[i]
-                bbox = detections.xyxy[i]
                 
                 self.tracked_objects[tracker_id] = {
                     "id": int(tracker_id),
-                    "class": class_name,
+                    "class": class_name_current,  # stabilized class (majority vote)
                     "first_seen": timestamp,
                     "last_seen": timestamp,
                     "max_confidence": float(confidence),
                     "detection_count": 1,
                     "avg_confidence": float(confidence),
-                    "bbox": bbox.tolist()
+                    "bbox": bbox.tolist(),
+                    "class_votes": defaultdict(int),
+                    "confirmed": False,
+                    "counted": False
                 }
-                
-                # İstatistik güncelle
-                self.detection_stats[class_name] += 1
-                self.detection_stats['total_unique_buildings'] += 1
+                # İlk oy
+                self.tracked_objects[tracker_id]["class_votes"][class_name_current] += 1
                 
             else:
                 # Mevcut objeyi güncelle
                 obj = self.tracked_objects[tracker_id]
                 obj["last_seen"] = timestamp
                 obj["detection_count"] += 1
-                new_conf = float(detections.confidence[i])
+                new_conf = float(confidence)
                 obj["avg_confidence"] = (obj["avg_confidence"] * (obj["detection_count"] - 1) + new_conf) / obj["detection_count"]
                 obj["max_confidence"] = max(obj["max_confidence"], new_conf)
-                obj["bbox"] = detections.xyxy[i].tolist()
+                obj["bbox"] = bbox.tolist()
+                # Vote current class
+                obj["class_votes"][class_name_current] += 1
+                # Stabilize class using majority vote
+                stabilized_class = max(obj["class_votes"].items(), key=lambda kv: kv[1])[0]
+                obj["class"] = stabilized_class
+                
+            # Confirm object when min hits reached for its stabilized class
+            obj = self.tracked_objects[tracker_id]
+            min_hits = self.min_hits_confirm.get(obj["class"], 3)
+            if not obj["confirmed"] and obj["detection_count"] >= min_hits:
+                obj["confirmed"] = True
+                # İstatistik güncelle sadece ilk kez onaylandığında
+                if not obj["counted"]:
+                    self.detection_stats[obj["class"]] += 1
+                    self.detection_stats['total_unique_buildings'] += 1
+                    obj["counted"] = True
     
     def extract_detection_info(self, detections: sv.Detections) -> List[Dict]:
         """Extract detection information for timeline"""
@@ -220,28 +280,39 @@ class DamageDetector:
     
     def annotate_frame(self, frame: np.ndarray, detections: sv.Detections) -> np.ndarray:
         """Annotate frame with detections"""
-        # Box annotator
-        box_annotator = sv.BoxAnnotator(
-            thickness=2,
-            text_thickness=1,
-            text_scale=0.5
-        )
+        # Box annotator (version-safe)
+        box_annotator = self._create_box_annotator()
         
         # Label annotator
         labels = []
         for i in range(len(detections)):
-            if detections.tracker_id is not None:
-                label = f"#{detections.tracker_id[i]} {self.class_names[detections.class_id[i]]} {detections.confidence[i]:.2f}"
+            trk = None if detections.tracker_id is None else detections.tracker_id[i]
+            cls_idx = int(detections.class_id[i]) if i < len(detections.class_id) else -1
+            base_class = self.class_names[cls_idx] if 0 <= cls_idx < len(self.class_names) else "?"
+            conf = float(detections.confidence[i]) if i < len(detections.confidence) else 0.0
+            if trk is not None and trk in self.tracked_objects:
+                obj = self.tracked_objects[trk]
+                stable_class = obj.get("class", base_class)
+                avg_conf = obj.get("avg_confidence", conf)
+                mark = "✓" if obj.get("confirmed", False) else "~"
+                label = f"#{int(trk)} {stable_class} {avg_conf:.2f} {mark}"
             else:
-                label = f"{self.class_names[detections.class_id[i]]} {detections.confidence[i]:.2f}"
+                label = f"{base_class} {conf:.2f}"
             labels.append(label)
         
         # Annotate
-        annotated = box_annotator.annotate(
-            scene=frame,
-            detections=detections,
-            labels=labels
-        )
+        try:
+            annotated = box_annotator.annotate(
+                scene=frame,
+                detections=detections,
+                labels=labels
+            )
+        except TypeError:
+            # Some versions may have different signature; try without labels
+            annotated = box_annotator.annotate(
+                scene=frame,
+                detections=detections
+            )
         
         # Add stats overlay
         self.add_stats_overlay(annotated)
@@ -262,61 +333,59 @@ class DamageDetector:
                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         
         y_offset = 60
-        for class_name, count in self.detection_stats.items():
-            if class_name != 'total_unique_buildings':
-                color = self.get_class_color(class_name)
-                cv2.putText(frame, f"{class_name}: {count}", (20, y_offset),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-                y_offset += 25
+        for class_name in ['Global Collapse', 'Partial Collapse', 'Non-Collapse']:
+            count = self.detection_stats.get(class_name, 0)
+            color = self.get_class_color(class_name)
+            cv2.putText(frame, f"{class_name}: {count}", (20, y_offset),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+            y_offset += 25
         
         cv2.putText(frame, f"Total Buildings: {self.detection_stats['total_unique_buildings']}", 
                    (20, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
     
     def get_class_color(self, class_name: str) -> Tuple[int, int, int]:
         """Get color for class visualization"""
-        colors = {
-            'Global Collapse': (0, 0, 255),      # Red
-            'Partial Collapse': (0, 165, 255),   # Orange
-            'Non-Collapse': (0, 255, 0)          # Green
-        }
-        return colors.get(class_name, (255, 255, 255))
+        return DamageConfig.CLASS_COLORS.get(class_name, (255, 255, 255))
     
     def compile_analysis_results(self, timeline: List[Dict]) -> Dict[str, Any]:
         """Compile final analysis results"""
-        
-        # Kritik durumları belirle
-        critical_buildings = []
-        moderate_buildings = []
-        safe_buildings = []
-        
-        for obj_id, obj_info in self.tracked_objects.items():
-            if obj_info["class"] == "Global Collapse":
-                critical_buildings.append(obj_info)
-            elif obj_info["class"] == "Partial Collapse":
-                moderate_buildings.append(obj_info)
-            else:
-                safe_buildings.append(obj_info)
-        
-        # Risk seviyesi
-        risk_level = "LOW"
-        if len(critical_buildings) > 0:
+        # Consider only confirmed objects for final analysis
+        confirmed_objs = [o for o in self.tracked_objects.values() if o.get("confirmed", False)]
+        critical_buildings = [o for o in confirmed_objs if o["class"] == "Global Collapse"]
+        moderate_buildings = [o for o in confirmed_objs if o["class"] == "Partial Collapse"]
+        safe_buildings = [o for o in confirmed_objs if o["class"] == "Non-Collapse"]
+
+        # Weighted risk score
+        weights = DamageConfig.RISK_WEIGHTS
+        total = max(len(confirmed_objs), 1)
+        weighted_sum = 0.0
+        for o in confirmed_objs:
+            w = weights.get(o["class"], 0.0)
+            weighted_sum += w * float(o.get("avg_confidence", 0.5))
+        risk_percentage = (weighted_sum / total) * 100.0
+
+        # Risk level thresholds
+        thresholds = DamageConfig.RISK_THRESHOLDS
+        if len(critical_buildings) >= thresholds["CRITICAL"]["min_collapsed"] or risk_percentage >= thresholds["CRITICAL"]["min_percentage"]:
             risk_level = "CRITICAL"
-        elif len(moderate_buildings) > 2:
+        elif risk_percentage >= thresholds["HIGH"]["min_percentage"] or len(moderate_buildings) >= thresholds["HIGH"]["min_moderate"]:
             risk_level = "HIGH"
-        elif len(moderate_buildings) > 0:
+        elif risk_percentage >= thresholds["MODERATE"]["min_percentage"] or len(moderate_buildings) >= thresholds["MODERATE"]["min_moderate"]:
             risk_level = "MODERATE"
-        
+        else:
+            risk_level = "LOW"
+
         return {
             "risk_level": risk_level,
             "critical_buildings": critical_buildings,
             "moderate_buildings": moderate_buildings,
             "safe_buildings": safe_buildings,
             "summary": {
-                "total_buildings": len(self.tracked_objects),
+                "total_buildings": len(confirmed_objs),
                 "collapsed": len(critical_buildings),
                 "partial_damage": len(moderate_buildings),
                 "no_damage": len(safe_buildings),
-                "risk_percentage": (len(critical_buildings) + len(moderate_buildings) * 0.5) / max(len(self.tracked_objects), 1) * 100
+                "risk_percentage": risk_percentage
             }
         }
     
@@ -324,14 +393,14 @@ class DamageDetector:
         """Create summary video with annotations"""
         try:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_dir = "damage_analysis"
+            output_dir = DamageConfig.OUTPUT_DIR
             os.makedirs(output_dir, exist_ok=True)
             
             output_path = os.path.join(output_dir, f"damage_analysis_{timestamp}.mp4")
             
             if frames:
                 h, w = frames[0].shape[:2]
-                fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                fourcc = cv2.VideoWriter_fourcc(*DamageConfig.VIDEO_CODEC)
                 out = cv2.VideoWriter(output_path, fourcc, fps/5, (w, h))  # Slower playback
                 
                 for frame in frames:
@@ -356,9 +425,29 @@ class DamageDetector:
             'total_unique_buildings': 0
         }
         if self.tracker:
-            self.tracker = sv.ByteTrack(
-                track_thresh=0.25,
-                track_buffer=30,
-                match_thresh=0.8,
-                frame_rate=30
-            )
+            try:
+                self.tracker = sv.ByteTrack()
+            except TypeError:
+                try:
+                    self.tracker = sv.ByteTrack(track_thresh=0.25)
+                except Exception:
+                    self.tracker = sv.ByteTrack()
+
+    def _filter_detections(self, detections: sv.Detections) -> sv.Detections:
+        """Filter detections by per-class confidence thresholds."""
+        if len(detections) == 0:
+            return detections
+        try:
+            import numpy as np
+            cls = np.array(detections.class_id)
+            conf = np.array(detections.confidence)
+            mask = np.zeros(len(cls), dtype=bool)
+            for idx in range(len(cls)):
+                c = int(cls[idx])
+                if 0 <= c < len(self.class_names):
+                    cname = self.class_names[c]
+                    th = self.class_conf_thresholds.get(cname, self.default_conf)
+                    mask[idx] = conf[idx] >= th
+            return detections[mask]
+        except Exception:
+            return detections

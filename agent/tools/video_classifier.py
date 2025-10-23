@@ -9,6 +9,8 @@ import shutil
 from datetime import datetime
 import traceback
 import platform
+from ..config import ModelConfig, VideoConfig, CameraConfig, DEMO_VIDEO_PATH, RECORDINGS_DIR
+from ..prompts import VideoClassifierPrompts
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -17,46 +19,15 @@ class VideoClassifier:
     """Handles video capture and classification with SmolVLM2"""
     
     def __init__(self):
-        self.model_path = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+        self.model_path = ModelConfig.SMOLVLM2_MODEL
         self.processor = None
         self.model = None
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
         self.is_loaded = False
-        self.demo_video_path = "demo.mp4"  # Placeholder demo video path
+        self.demo_video_path = DEMO_VIDEO_PATH
         # Camera streams
-        self.CAMERA_STREAMS = {
-            "demo": {
-                "url": "LOCAL_DEMO",
-                "name": "Demo Video",
-                "location": "Test"
-            },
-            "kapali_carsi": {
-                "url": "https://livestream.ibb.gov.tr/cam_turistik/b_kapalicarsi.stream/playlist.m3u8",
-                "name": "Kapalı Çarşı",
-                "location": "İstanbul"
-            },
-            "metrohan": {
-                "url": "https://livestream.ibb.gov.tr/cam_turistik/b_metrohan.stream/playlist.m3u8",
-                "name": "Metrohan",
-                "location": "İstanbul"
-            },
-            "sarachane": {
-                "url": "https://livestream.ibb.gov.tr/cam_turistik/b_sarachane.stream/playlist.m3u8",
-                "name": "Saraçhane",
-                "location": "İstanbul"
-            },
-            "sultanahmet": {
-                "url": "https://livestream.ibb.gov.tr/cam_turistik/b_sultanahmet.stream/playlist.m3u8",
-                "name": "Sultanahmet",
-                "location": "İstanbul"
-            },
-            "taksim": {
-                "url": "https://livestream.ibb.gov.tr/cam_turistik/b_taksim_meydan.stream/playlist.m3u8",
-                "name": "Taksim Meydanı",
-                "location": "İstanbul"
-            },
-        }
+        self.CAMERA_STREAMS = CameraConfig.CAMERA_STREAMS
 
     def load_model(self):
         """Load the SmolVLM2 model and processor."""
@@ -96,12 +67,7 @@ class VideoClassifier:
         # Demo dosyası var mı kontrol et
         if not os.path.exists(self.demo_video_path):
             # Alternatif yollar dene
-            alternative_paths = [
-                "demo.mp4",
-                "./demo.mp4",
-                "recordings/demo.mp4",
-                "../demo.mp4"
-            ]
+            alternative_paths = VideoConfig.DEMO_VIDEO_ALTERNATIVE_PATHS
             
             demo_found = False
             for path in alternative_paths:
@@ -124,7 +90,7 @@ class VideoClassifier:
             
             # Watermark'lı kopya oluştur
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            recordings_dir = "recordings"
+            recordings_dir = RECORDINGS_DIR
             os.makedirs(recordings_dir, exist_ok=True)
             output_path = os.path.join(recordings_dir, f"demo_analysis_{timestamp}.mp4")
             
@@ -168,17 +134,17 @@ class VideoClassifier:
             # Watermark filter
             if font_file and os.path.exists(font_file):
                 filter_parts = [
-                    f"drawtext=fontfile='{font_file}':text='HIZIR AI - DEMO':fontsize=40:fontcolor=red:borderw=3:bordercolor=white:x=(w-text_w)/2:y=30",
-                    f"drawtext=fontfile='{font_file}':text='TEST ANALİZİ':fontsize=25:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
-                    f"drawtext=fontfile='{font_file}':text='Demo Video':fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
-                    f"drawtext=fontfile='{font_file}':text='{timestamp}':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45"
+                    f"drawtext=fontfile='{font_file}':text='{VideoConfig.WATERMARK_MAIN_TEXT} - DEMO':fontsize={VideoConfig.WATERMARK_FONT_SIZES['main']}:fontcolor={VideoConfig.WATERMARK_COLORS['demo']}:borderw=3:bordercolor=white:x=(w-text_w)/2:y=30",
+                    f"drawtext=fontfile='{font_file}':text='{VideoConfig.WATERMARK_DEMO_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['sub']}:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
+                    f"drawtext=fontfile='{font_file}':text='Demo Video':fontsize={VideoConfig.WATERMARK_FONT_SIZES['location']}:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
+                    f"drawtext=fontfile='{font_file}':text='{timestamp}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['timestamp']}:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45"
                 ]
             else:
                 filter_parts = [
-                    "drawtext=text='HIZIR AI - DEMO':fontsize=40:fontcolor=red:borderw=3:bordercolor=white:x=(w-text_w)/2:y=30",
-                    "drawtext=text='TEST ANALIZI':fontsize=25:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
-                    "drawtext=text='Demo Video':fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
-                    f"drawtext=text='{timestamp}':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45"
+                    f"drawtext=text='{VideoConfig.WATERMARK_MAIN_TEXT} - DEMO':fontsize={VideoConfig.WATERMARK_FONT_SIZES['main']}:fontcolor={VideoConfig.WATERMARK_COLORS['demo']}:borderw=3:bordercolor=white:x=(w-text_w)/2:y=30",
+                    f"drawtext=text='{VideoConfig.WATERMARK_DEMO_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['sub']}:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
+                    f"drawtext=text='Demo Video':fontsize={VideoConfig.WATERMARK_FONT_SIZES['location']}:fontcolor=yellow:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
+                    f"drawtext=text='{timestamp}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['timestamp']}:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45"
                 ]
             
             vf_string = ",".join(filter_parts)
@@ -187,9 +153,9 @@ class VideoClassifier:
                 "ffmpeg",
                 "-i", input_path,
                 "-vf", vf_string,
-                "-c:v", "libx264",
-                "-preset", "fast",
-                "-crf", "23",
+                "-c:v", VideoConfig.VIDEO_CODEC,
+                "-preset", VideoConfig.PRESET,
+                "-crf", str(VideoConfig.CRF),
                 "-c:a", "copy",
                 "-y",
                 output_path
@@ -203,7 +169,7 @@ class VideoClassifier:
         except Exception as e:
             logger.error(f"Failed to add watermark: {e}")
             return False
-    def capture_live_stream(self, location_key: str, duration: int = 10) -> Dict[str, Any]:
+    def capture_live_stream(self, location_key: str, duration: int = VideoConfig.DEFAULT_DURATION) -> Dict[str, Any]:
         """Capture video from live stream with watermark"""
         logger.info(f"Capturing video from: {location_key}")
         if location_key == "demo":
@@ -238,20 +204,20 @@ class VideoClassifier:
             if font_file and os.path.exists(font_file):
                 # With font file
                 filter_parts = [
-                    f"drawtext=fontfile='{font_file}':text='HIZIR AI':fontsize=40:fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:y=30",
-                    f"drawtext=fontfile='{font_file}':text='DEPREM ANALİZİ':fontsize=25:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
-                    f"drawtext=fontfile='{font_file}':text='{location_display}':fontsize=20:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
-                    f"drawtext=fontfile='{font_file}':text='{current_time}':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45",
-                    f"drawtext=fontfile='{font_file}':text='● CANLI':fontsize=20:fontcolor=red:box=1:boxcolor=white@0.9:boxborderw=5:x=w-tw-10:y=10"
+                    f"drawtext=fontfile='{font_file}':text='{VideoConfig.WATERMARK_MAIN_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['main']}:fontcolor={VideoConfig.WATERMARK_COLORS['main']}:borderw=3:bordercolor=black:x=(w-text_w)/2:y=30",
+                    f"drawtext=fontfile='{font_file}':text='{VideoConfig.WATERMARK_SUB_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['sub']}:fontcolor={VideoConfig.WATERMARK_COLORS['sub']}:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
+                    f"drawtext=fontfile='{font_file}':text='{location_display}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['location']}:fontcolor={VideoConfig.WATERMARK_COLORS['location']}:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
+                    f"drawtext=fontfile='{font_file}':text='{current_time}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['timestamp']}:fontcolor={VideoConfig.WATERMARK_COLORS['timestamp']}:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45",
+                    f"drawtext=fontfile='{font_file}':text='{VideoConfig.WATERMARK_LIVE_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['live']}:fontcolor={VideoConfig.WATERMARK_COLORS['live']}:box=1:boxcolor=white@0.9:boxborderw=5:x=w-tw-10:y=10"
                 ]
             else:
                 # Without font file (use system default)
                 filter_parts = [
-                    "drawtext=text='HIZIR AI':fontsize=40:fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:y=30",
-                    "drawtext=text='DEPREM ANALIZI':fontsize=25:fontcolor=white:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
-                    f"drawtext=text='{location_display}':fontsize=20:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
-                    f"drawtext=text='{current_time}':fontsize=18:fontcolor=white:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45",
-                    "drawtext=text='CANLI':fontsize=20:fontcolor=red:box=1:boxcolor=white@0.9:boxborderw=5:x=w-tw-10:y=10"
+                    f"drawtext=text='{VideoConfig.WATERMARK_MAIN_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['main']}:fontcolor={VideoConfig.WATERMARK_COLORS['main']}:borderw=3:bordercolor=black:x=(w-text_w)/2:y=30",
+                    f"drawtext=text='{VideoConfig.WATERMARK_SUB_TEXT}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['sub']}:fontcolor={VideoConfig.WATERMARK_COLORS['sub']}:borderw=2:bordercolor=black:x=(w-text_w)/2:y=80",
+                    f"drawtext=text='{location_display}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['location']}:fontcolor={VideoConfig.WATERMARK_COLORS['location']}:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=10",
+                    f"drawtext=text='{current_time}':fontsize={VideoConfig.WATERMARK_FONT_SIZES['timestamp']}:fontcolor={VideoConfig.WATERMARK_COLORS['timestamp']}:box=1:boxcolor=black@0.7:boxborderw=5:x=10:y=45",
+                    f"drawtext=text='CANLI':fontsize={VideoConfig.WATERMARK_FONT_SIZES['live']}:fontcolor={VideoConfig.WATERMARK_COLORS['live']}:box=1:boxcolor=white@0.9:boxborderw=5:x=w-tw-10:y=10"
                 ]
             
             vf_string = ",".join(filter_parts)
@@ -262,10 +228,10 @@ class VideoClassifier:
                 "-i", m3u8_url,
                 "-t", str(duration),
                 "-vf", vf_string,
-                "-c:v", "libx264",
-                "-preset", "fast",
-                "-crf", "23",
-                "-c:a", "aac",
+                "-c:v", VideoConfig.VIDEO_CODEC,
+                "-preset", VideoConfig.PRESET,
+                "-crf", str(VideoConfig.CRF),
+                "-c:a", VideoConfig.AUDIO_CODEC,
                 "-y",
                 tmp_path
             ]
@@ -338,21 +304,11 @@ class VideoClassifier:
         font_paths = []
         
         if system == "Windows":
-            font_paths = [
-                "C:/Windows/Fonts/arial.ttf",
-                "C:/Windows/Fonts/Arial.ttf",
-                "C:/Windows/Fonts/calibri.ttf"
-            ]
+            font_paths = VideoConfig.FONT_PATHS["windows"]
         elif system == "Darwin":  # macOS
-            font_paths = [
-                "/System/Library/Fonts/Helvetica.ttc",
-                "/Library/Fonts/Arial.ttf"
-            ]
+            font_paths = VideoConfig.FONT_PATHS["macos"]
         else:  # Linux
-            font_paths = [
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-            ]
+            font_paths = VideoConfig.FONT_PATHS["linux"]
         
         for font in font_paths:
             if os.path.exists(font):

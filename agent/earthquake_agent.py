@@ -5,6 +5,8 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 from .state import AgentState
 from .tools.earthquake_tool import EarthquakeTool
+from .config import ModelConfig, EarthquakeConfig
+from .prompts import EarthquakeAgentPrompts
 import logging
 import json
 import folium
@@ -22,10 +24,10 @@ class EarthquakeAgent:
         """Initialize earthquake agent with Phi4"""
         try:
             self.llm = OllamaLLM(
-                model="phi4-mini:latest",
-                base_url="http://localhost:11434",
-                temperature=0.3,
-                num_predict=1024,
+                model=ModelConfig.PHI4_MODEL,
+                base_url=ModelConfig.PHI4_BASE_URL,
+                temperature=ModelConfig.PHI4_TEMPERATURE,
+                num_predict=ModelConfig.PHI4_NUM_PREDICT,
             )
             logger.info("Phi4 Agent başarıyla başlatıldı")
         except Exception as e:
@@ -42,10 +44,10 @@ class EarthquakeAgent:
             logger.info("Deprem verileri toplanıyor...")
             
             # Ham veriyi al - daha detaylı
-            earthquakes_list = self.earthquake_tool.get_detailed_earthquakes(limit=30)
+            earthquakes_list = self.earthquake_tool.get_detailed_earthquakes(limit=EarthquakeConfig.DEFAULT_LIMIT)
             
             # Büyük depremleri filtrele
-            big_earthquakes = [eq for eq in earthquakes_list if eq.get('magnitude', 0) >= 4.0]
+            big_earthquakes = [eq for eq in earthquakes_list if eq.get('magnitude', 0) >= EarthquakeConfig.SIGNIFICANT_MAGNITUDE_THRESHOLD]
             
             return {
                 "status": "success",
@@ -68,11 +70,11 @@ class EarthquakeAgent:
         try:
             # Türkiye merkezli harita
             m = folium.Map(
-                location=[39.0, 35.0],
-                zoom_start=6,
+                location=EarthquakeConfig.MAP_CENTER,
+                zoom_start=EarthquakeConfig.MAP_ZOOM,
                 tiles='OpenStreetMap',
-                width='100%',
-                height='400px'
+                width=EarthquakeConfig.MAP_SIZE["width"],
+                height=EarthquakeConfig.MAP_SIZE["height"]
             )
             
             # Harita kontrolleri ekle
@@ -89,22 +91,14 @@ class EarthquakeAgent:
                     time = eq.get('time', '')
                     
                     # Magnitude'a göre renk ve boyut
-                    if mag >= 5.0:
-                        color = 'darkred'
-                        icon_color = 'white'
-                        radius = 15
-                    elif mag >= 4.0:
-                        color = 'red'
-                        icon_color = 'white'
-                        radius = 12
-                    elif mag >= 3.0:
-                        color = 'orange'
-                        icon_color = 'white'
-                        radius = 9
-                    else:
-                        color = 'yellow'
-                        icon_color = 'black'
-                        radius = 6
+                    color = "yellow"  # default
+                    radius = 6       # default
+                    
+                    for threshold in sorted(EarthquakeConfig.MAGNITUDE_COLORS.keys(), reverse=True):
+                        if mag >= threshold:
+                            color = EarthquakeConfig.MAGNITUDE_COLORS[threshold]["color"]
+                            radius = EarthquakeConfig.MAGNITUDE_COLORS[threshold]["radius"]
+                            break
                     
                     # Popup içeriği
                     popup_html = f"""
@@ -117,16 +111,16 @@ class EarthquakeAgent:
                     </div>
                     """
                     
-                    # Circle marker ekle
+                    # Circle marker ekle (daha belirgin)
                     folium.CircleMarker(
                         location=[lat, lon],
                         radius=radius,
                         popup=folium.Popup(popup_html, max_width=250),
-                        color=color,
+                        color='#000000',  # Siyah kenar çizgisi
                         fill=True,
                         fillColor=color,
-                        fillOpacity=0.7,
-                        weight=2
+                        fillOpacity=0.85,  # Daha opak
+                        weight=3  # Daha kalın kenar
                     ).add_to(m)
                     
                     # Büyük depremler için etiket ekle
@@ -144,17 +138,18 @@ class EarthquakeAgent:
                     logger.error(f"Marker eklenirken hata: {e}")
                     continue
             
-            # Harita lejandı ekle
+            # Harita lejandı ekle (renkler güncellendi)
             legend_html = '''
             <div style="position: fixed; 
-                        bottom: 50px; right: 50px; width: 150px; height: 120px; 
-                        background-color: white; z-index:9999; font-size:12px;
-                        border:2px solid grey; border-radius: 5px; padding: 10px">
-                <p style="margin: 5px;"><b>Deprem Büyüklükleri</b></p>
-                <p style="margin: 3px;"><span style="color: darkred;">●</span> M ≥ 5.0</p>
-                <p style="margin: 3px;"><span style="color: red;">●</span> M 4.0-4.9</p>
-                <p style="margin: 3px;"><span style="color: orange;">●</span> M 3.0-3.9</p>
-                <p style="margin: 3px;"><span style="color: gold;">●</span> M < 3.0</p>
+                        bottom: 50px; right: 50px; width: 160px; height: 130px; 
+                        background-color: white; z-index:9999; font-size:13px;
+                        border:3px solid #333; border-radius: 8px; padding: 12px;
+                        box-shadow: 0 4px 6px rgba(0,0,0,0.3);">
+                <p style="margin: 5px 0;"><b>📊 Deprem Büyüklükleri</b></p>
+                <p style="margin: 5px 0;"><span style="color: #8B0000; font-size: 18px;">●</span> M ≥ 5.0</p>
+                <p style="margin: 5px 0;"><span style="color: #FF0000; font-size: 16px;">●</span> M 4.0-4.9</p>
+                <p style="margin: 5px 0;"><span style="color: #FF6600; font-size: 14px;">●</span> M 3.0-3.9</p>
+                <p style="margin: 5px 0;"><span style="color: #FFD700; font-size: 12px;">●</span> M < 3.0</p>
             </div>
             '''
             m.get_root().html.add_child(folium.Element(legend_html))
@@ -186,29 +181,17 @@ class EarthquakeAgent:
             }
             
             # Phi4'e analiz için prompt oluştur
-            prompt = f"""Sen bir deprem uzmanısın. Aşağıdaki deprem verilerini analiz et:
-
-KULLANICI SORUSU: {query}
-
-İSTATİSTİKLER:
-- Toplam deprem sayısı: {stats['total']}
-- Önemli deprem sayısı (M≥4.0): {stats['significant']}
-- En büyük deprem: M{stats['max_magnitude']}
-- En son deprem konumu: {stats['recent_location']}
-
-ÖNEMLİ DEPREMLER:
-"""
-            for eq in significant[:5]:  # İlk 5 büyük deprem
-                prompt += f"- M{eq['magnitude']} - {eq['location']} ({eq['time']})\n"
-
-            prompt += """
-Lütfen:
-1. Genel durumu özetle
-2. Önemli depremleri vurgula
-3. Eğer büyük deprem varsa güvenlik önerisi ver
-4. Kısa ve net ol
-
-YANIT:"""
+            prompt = EarthquakeAgentPrompts.ANALYSIS_PROMPT_TEMPLATE.format(
+                query=query,
+                total=stats['total'],
+                significant=stats['significant'],
+                max_magnitude=stats['max_magnitude'],
+                recent_location=stats['recent_location'],
+                significant_earthquakes='\n'.join([
+                    f"- M{eq['magnitude']} - {eq['location']} ({eq['time']})"
+                    for eq in significant[:5]
+                ])
+            )
 
             # Phi4'ten analiz al
             analysis = self.llm.invoke(prompt)
